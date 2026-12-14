@@ -17,7 +17,6 @@
     <SelfContained>false</SelfContained>
     <PublishSingleFile>true</PublishSingleFile>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
-    <IncludeAllContentForSelfExtract>true</IncludeAllContentForSelfExtract>
     <DebugType>embedded</DebugType>
   </PropertyGroup>
 
@@ -29,7 +28,10 @@
   </Target>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
+    <Compile Remove="tests\**\*.cs" />
+    <InternalsVisibleTo Include="PlayAsTV.Tests" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26"
+                      PrivateAssets="contentfiles;analyzers;build;buildTransitive" />
   </ItemGroup>
 
   <ItemGroup>

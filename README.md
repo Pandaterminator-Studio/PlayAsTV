@@ -1,5 +1,20 @@
 # PlayAsTV
 
+## PC playback in this fork
+
+**GTA VI cloud streaming is still unavailable on PC.** This fork displays
+`DeviceTypeNotAllowed` when Xbox rejects a session. The status bar then offers
+**Remote Play from your Xbox**. The browser only opens when you choose it.
+
+To play GTA VI from your own Xbox Series X|S, install the game on the console
+and [enable remote features](https://news.xbox.com/en-us/2026/11/23/grand-theft-auto-vi-xbox-cloud-and-remote-play/).
+Open [Xbox Remote Play](https://play.xbox.com/remoteplay) or run
+`PlayAsTV.exe --remote-play`. This switch opens Microsoft's page in your
+default browser and exits before loading the client profile, WebView2 or logging.
+Your console runs the game and sends the video to your PC.
+
+## Upstream project
+
 [![CI](https://github.com/Ayremback/PlayAsTV/actions/workflows/build.yml/badge.svg)](https://github.com/Ayremback/PlayAsTV/actions/workflows/build.yml)
 [![.NET 8](https://img.shields.io/badge/.NET-8.0-512BD4?logo=dotnet)](https://dotnet.microsoft.com/download/dotnet/8.0)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-blue)](#build--run)
@@ -185,6 +200,9 @@ If Fortnite streams and GTA refuses, you are looking at the **title / device-typ
 
 ## Build & run
 
+Run the offline playback tests on Windows with `dotnet test tests/PlayAsTV.Tests.csproj -c Release`.
+The tests use synthetic session responses and video states. They require no Xbox account.
+
 ```powershell
 dotnet build -c Release
 dotnet run -c Release                          # config.json (Fortnite by default)
@@ -344,7 +362,7 @@ Two always-visible bars explain probe state (not Xbox marketing UI):
 
 | Bar | Meaning |
 | --- | --- |
-| **Top — `Video stream: …`** | Result of the 90 s HTML5 `<video>` probe after a launch/stream navigation. Examples: waiting (no `readyState ≥ 3` yet), playing, failed after 90 s, subscription wall, or on-page error text. **Green “playing” ≠ GTA VI unlocked** — it only means a video element is playing (e.g. Fortnite). |
+| **Top — stream status** | The 90-second check looks for active video on a stream page. Paused, ended, seeking and errored videos do not count. An explicit device refusal takes precedence in both the status bar and the final report. Green indicates video activity only. It cannot identify the game. |
 | **Bottom — `Xbox web session: …`** | Whether WebView2 has **site cookies** on `play.xbox.com` / `xboxlive.com`. Present ≈ browser looks signed in; absent ≈ sign in (e.g. `--profil=connexion`). This is **not** GSSV `devicetype` attestation and does **not** mean cloud streaming is allowed for a restricted title. |
 
 In-app chrome (bars, F12 panel, dialogs) is **English**. Xbox / Microsoft pages keep whatever locale your account uses (often French).

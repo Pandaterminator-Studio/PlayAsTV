@@ -6,9 +6,15 @@ namespace PlayAsTV;
 internal static class Program
 {
     [STAThread]
-    private static void Main()
+    private static void Main(string[] args)
     {
         ApplicationConfiguration.Initialize();
+        if (args.Contains("--remote-play", StringComparer.OrdinalIgnoreCase))
+        {
+            Environment.ExitCode = OuvrirLectureADistance() ? 0 : 1;
+            return;
+        }
+
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
 
         Application.ThreadException += (_, e) =>
@@ -58,6 +64,24 @@ internal static class Program
                 "PlayAsTV",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Error);
+        }
+    }
+
+    // Utiliser le navigateur système, sans transmettre le profil ni les cookies de WebView2.
+    internal static bool OuvrirLectureADistance()
+    {
+        const string url = "https://play.xbox.com/remoteplay";
+        try
+        {
+            using var navigateur = System.Diagnostics.Process.Start(
+                new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true });
+            return true;
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            MessageBox.Show("Could not start your browser. Open " + url + " to connect to your console.",
+                "Xbox Remote Play", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return false;
         }
     }
 }

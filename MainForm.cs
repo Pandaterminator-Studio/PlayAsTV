@@ -98,7 +98,9 @@ internal sealed class MainForm : Form
     private readonly ObservateurRequetes _observateur;
     private readonly TextBox _zoneEchec;
     private readonly Label _indicateurSession;
+    private readonly Panel _barreFlux;
     private readonly Label _verdictFlux;
+    private readonly Button _lectureADistance;
     private readonly TextBox _zoneDiag;
     private readonly FluxDiagnostic _fluxDiagnostic = new();
     private readonly CollecteDiagnostic _collecte;
@@ -121,7 +123,7 @@ internal sealed class MainForm : Form
     {
         _configuration = configuration;
         _observateur = new ObservateurRequetes(configuration);
-        _collecte = new CollecteDiagnostic(configuration);
+        _collecte = new CollecteDiagnostic(configuration, _fluxDiagnostic);
         _observateur.QuandTokenFourni(_collecte.NoterTokenFourni);
         _collecte.Ouvrir();
 
@@ -382,10 +384,15 @@ internal sealed class MainForm : Form
         };
         AppliquerIndicateur(false);
 
-        _verdictFlux = new Label
+        _barreFlux = new Panel
         {
             Dock = DockStyle.Top,
-            Height = 40,
+            Height = 40
+        };
+        _verdictFlux = new Label
+        {
+            Dock = DockStyle.Fill,
+            AutoEllipsis = true,
             TextAlign = ContentAlignment.MiddleLeft,
             Padding = new Padding(12, 0, 8, 0),
             Font = new Font("Segoe UI", 11f, FontStyle.Bold),
@@ -393,6 +400,19 @@ internal sealed class MainForm : Form
             BackColor = Color.FromArgb(72, 56, 12),
             ForeColor = Color.FromArgb(255, 196, 64)
         };
+        _lectureADistance = new Button
+        {
+            Dock = DockStyle.Right,
+            AutoSize = true,
+            FlatStyle = FlatStyle.Flat,
+            BackColor = Color.FromArgb(30, 60, 44),
+            ForeColor = Color.White,
+            Text = "Remote Play from your Xbox ↗",
+            Visible = false
+        };
+        _lectureADistance.Click += (_, _) => Program.OuvrirLectureADistance();
+        _barreFlux.Controls.Add(_verdictFlux);
+        _barreFlux.Controls.Add(_lectureADistance);
         _fluxDiagnostic.Verdict += AppliquerVerdictFlux;
 
         _zoneDiag = new TextBox
@@ -416,7 +436,7 @@ internal sealed class MainForm : Form
         Controls.Add(_panneau);
         Controls.Add(_zoneDiag);
         Controls.Add(_indicateurSession);
-        Controls.Add(_verdictFlux);
+        Controls.Add(_barreFlux);
 
         _rafraichissement = new System.Windows.Forms.Timer { Interval = 250 };
         _rafraichissement.Tick += RafraichirJournal;
@@ -1424,19 +1444,15 @@ internal sealed class MainForm : Form
             return;
         }
 
+        var etat = _fluxDiagnostic.Etat;
         _verdictFlux.Text = verdict;
-        if (verdict.Contains("playing", StringComparison.OrdinalIgnoreCase)
-            || verdict.Contains("en cours", StringComparison.OrdinalIgnoreCase))
+        _lectureADistance.Visible = etat == EtatFlux.AppareilRefuse;
+        if (etat == EtatFlux.Lecture)
         {
             _verdictFlux.BackColor = Color.FromArgb(18, 72, 36);
             _verdictFlux.ForeColor = Color.FromArgb(120, 220, 140);
         }
-        else if (verdict.Contains("failed", StringComparison.OrdinalIgnoreCase)
-            || verdict.Contains("error", StringComparison.OrdinalIgnoreCase)
-            || verdict.Contains("subscription", StringComparison.OrdinalIgnoreCase)
-            || verdict.Contains("échec", StringComparison.OrdinalIgnoreCase)
-            || verdict.Contains("erreur", StringComparison.OrdinalIgnoreCase)
-            || verdict.Contains("blocage", StringComparison.OrdinalIgnoreCase))
+        else if (etat != EtatFlux.Attente)
         {
             _verdictFlux.BackColor = Color.FromArgb(72, 18, 18);
             _verdictFlux.ForeColor = Color.FromArgb(255, 120, 120);
@@ -1447,13 +1463,9 @@ internal sealed class MainForm : Form
             _verdictFlux.ForeColor = Color.FromArgb(255, 196, 64);
         }
 
+        Journal.Flux(verdict);
         Journal.Session("Stream verdict: " + verdict);
-        if (verdict.Contains("playing", StringComparison.OrdinalIgnoreCase)
-            || verdict.Contains("en cours", StringComparison.OrdinalIgnoreCase))
-            _collecte.NoterFluxDemarre();
-        else if ((verdict.Contains("subscription", StringComparison.OrdinalIgnoreCase)
-                || verdict.Contains("blocage formule", StringComparison.OrdinalIgnoreCase))
-            && _coeur is not null)
+        if (etat == EtatFlux.Abonnement && _coeur is not null)
             _ = _collecte.NoterBlocageAsync(_coeur);
     }
 
@@ -1519,7 +1531,7 @@ internal sealed class MainForm : Form
     private void BasculerModeCapture()
     {
         _modeCapture = !_modeCapture;
-        _verdictFlux.Visible = !_modeCapture;
+        _barreFlux.Visible = !_modeCapture;
         _indicateurSession.Visible = !_modeCapture;
         if (_modeCapture)
         {
@@ -1734,6 +1746,7 @@ internal sealed class MainForm : Form
     {
         var sb = new StringBuilder();
         sb.Append("Profile: ").AppendLine(_configuration.Chemin);
+        sb.AppendLine(_verdictFlux.Text);
         sb.Append("URL: ").AppendLine(_configuration.StreamUrl);
         sb.Append("spoof: ").AppendLine(_configuration.Spoof ? "yes" : "no");
         sb.Append("Xbox web session: ").AppendLine(_sessionDetectee == true

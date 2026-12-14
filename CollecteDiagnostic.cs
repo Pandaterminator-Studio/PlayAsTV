@@ -62,7 +62,7 @@ internal sealed partial class CollecteDiagnostic
     private bool _blocageDetecte;
     private bool _blocageJournalise;
     private string? _blocageExtrait;
-    private bool _fluxDemarre;
+    private readonly FluxDiagnostic _diagnostic;
     private int _fini;
     private string? _gsToken;
     private string? _xbl3;
@@ -75,9 +75,10 @@ internal sealed partial class CollecteDiagnostic
     private string _deviceInfo = "";
     private int _tokenFourniJournalise;
 
-    public CollecteDiagnostic(ConfigurationClient configuration)
+    public CollecteDiagnostic(ConfigurationClient configuration, FluxDiagnostic diagnostic)
     {
         _configuration = configuration;
+        _diagnostic = diagnostic;
     }
 
     public static string Script { get; } = """
@@ -999,11 +1000,6 @@ internal sealed partial class CollecteDiagnostic
         }
     }
 
-    public void NoterFluxDemarre()
-    {
-        _fluxDemarre = true;
-    }
-
     public async Task NoterBlocageAsync(CoreWebView2 coeur)
     {
         if (_blocageJournalise)
@@ -1041,28 +1037,15 @@ internal sealed partial class CollecteDiagnostic
             return;
 
         var url = _derniereUrl;
-        var videos = 0;
-        var demarre = false;
+        ReleveVideos? releve = null;
         if (coeur is not null)
         {
             try
             {
                 if (!string.IsNullOrWhiteSpace(coeur.Source))
                     url = coeur.Source;
-                var json = await coeur.ExecuteScriptAsync("""
-                    (function () {
-                      var videos = document.querySelectorAll("video");
-                      var surStream = location.href.indexOf("/stream/") >= 0;
-                      return { videos: videos.length, demarre: surStream && videos.length > 0, url: location.href };
-                    })()
-                    """);
-                using var document = JsonDocument.Parse(json);
-                var racine = document.RootElement;
-                if (racine.TryGetProperty("videos", out var nombre) && nombre.TryGetInt32(out var n))
-                    videos = n;
-                demarre = racine.TryGetProperty("demarre", out var drapeau) && drapeau.ValueKind == JsonValueKind.True;
-                if (racine.TryGetProperty("url", out var urlJson))
-                    url = urlJson.GetString() ?? url;
+                releve = await ReleveVideos.LireAsync(coeur);
+                url = releve.Url;
             }
             catch (Exception ex)
             {
@@ -1070,7 +1053,12 @@ internal sealed partial class CollecteDiagnostic
             }
         }
 
-        _fluxDemarre = demarre;
+        var demarre = _diagnostic.LectureConfirmee(releve);
+        if (_diagnostic.Etat == EtatFlux.AppareilRefuse)
+        {
+            _blocageDetecte = true;
+            _blocageExtrait = "DeviceTypeNotAllowed";
+        }
         _derniereUrl = url;
         var maintenant = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         var duree = _debutMs == 0 ? 0 : maintenant - _debutMs;
@@ -1080,7 +1068,7 @@ internal sealed partial class CollecteDiagnostic
             ["type"] = "flux",
             ["demarre"] = demarre,
             ["url_finale"] = url,
-            ["videos"] = videos
+            ["videos"] = releve?.Videos.Length ?? 0
         });
         EcrireEvenement(new JsonObject
         {
@@ -1390,6 +1378,7 @@ internal sealed partial class CollecteDiagnostic
     {
         if (!EstV5Sessions(url))
             return;
+        _diagnostic.NoterReponseSession(status, corps);
         EcrireEvenement(new JsonObject
         {
             ["type"] = "session-app",

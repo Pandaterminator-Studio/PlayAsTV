@@ -5,9 +5,35 @@ using Microsoft.Web.WebView2.Core;
 
 namespace PlayAsTV;
 
+internal enum EtatFlux { Inactif, Attente, Lecture, AppareilRefuse, Abonnement, Erreur, Expire }
+
+internal sealed record EtatVideo(int ReadyState, bool Paused, bool Ended, bool Seeking, bool Error);
+
+internal sealed record ReleveVideos(string Url, EtatVideo[] Videos)
+{
+    public bool EnLecture =>
+        Uri.TryCreate(Url, UriKind.Absolute, out var uri)
+        && uri.AbsolutePath.Contains("/stream/", StringComparison.OrdinalIgnoreCase)
+        && Videos.Any(v => v.ReadyState >= 3 && !v.Paused && !v.Ended && !v.Seeking && !v.Error);
+
+    public static async Task<ReleveVideos> LireAsync(CoreWebView2 coeur)
+    {
+        const string script = """
+            ({
+              Url: location.href,
+              Videos: Array.from(document.querySelectorAll("video"), v => ({
+                ReadyState: v.readyState, Paused: v.paused, Ended: v.ended, Seeking: v.seeking, Error: !!v.error
+              }))
+            })
+            """;
+        var json = await coeur.ExecuteScriptAsync(script);
+        return JsonSerializer.Deserialize<ReleveVideos>(json) ?? new ReleveVideos(coeur.Source, []);
+    }
+}
+
 /// <summary>
 /// Vérifie qu'une navigation vers le flux produit vraiment une vidéo en lecture.
-/// Le minuteur dure 90 s. Un readyState d'au moins 3 compte comme un démarrage.
+/// Le refus explicite du service prime sur la présence d'une vidéo.
 /// </summary>
 internal sealed class FluxDiagnostic : IDisposable
 {
@@ -16,13 +42,13 @@ internal sealed class FluxDiagnostic : IDisposable
     private readonly System.Windows.Forms.Timer _sondage = new() { Interval = 2000 };
     private CoreWebView2? _coeur;
     private DateTime _echeanceUtc;
-    private bool _actif;
-    private bool _lectureAtteinte;
+    private int _generation;
     private bool _sondageEnCours;
     private int _dernierHttp;
     private Func<string, bool>? _estFiche;
 
     public event Action<string>? Verdict;
+    public EtatFlux Etat { get; private set; }
 
     public FluxDiagnostic()
     {
@@ -47,11 +73,11 @@ internal sealed class FluxDiagnostic : IDisposable
     /// <summary>Relance l'observation à chaque navigation vers stream_url.</summary>
     public void Demarrer()
     {
-        _actif = true;
-        _lectureAtteinte = false;
+        _generation++;
+        Etat = EtatFlux.Attente;
+        _dernierHttp = 0;
         _echeanceUtc = DateTime.UtcNow.AddSeconds(DureeSecondes);
         _sondage.Start();
-        Journal.Flux("Timer started: " + DureeSecondes.ToString(CultureInfo.InvariantCulture) + " s.");
         Verdict?.Invoke(
             "Video stream: waiting — no HTML5 playback yet ("
             + DureeSecondes.ToString(CultureInfo.InvariantCulture) + "s probe)");
@@ -59,55 +85,96 @@ internal sealed class FluxDiagnostic : IDisposable
 
     public void Dispose()
     {
+        _generation++;
         _sondage.Stop();
         _sondage.Dispose();
     }
 
-    private async Task SonderAsync()
+    private void Terminer(EtatFlux etat, string message)
     {
-        if (!_actif || _sondageEnCours || _coeur is null)
+        Etat = etat;
+        _sondage.Stop();
+        Verdict?.Invoke(message);
+    }
+
+    public void NoterReponseSession(int status, string corps)
+    {
+        if (status is < 400 or >= 500 || Etat == EtatFlux.AppareilRefuse)
             return;
 
+        try
+        {
+            using var document = JsonDocument.Parse(corps);
+            var racine = document.RootElement;
+            if (racine.ValueKind == JsonValueKind.Object && racine.TryGetProperty("code", out var code)
+                && code.ValueKind == JsonValueKind.String && code.ValueEquals("DeviceTypeNotAllowed"))
+            {
+                Terminer(EtatFlux.AppareilRefuse, "Cloud unavailable on this device (DeviceTypeNotAllowed)");
+            }
+        }
+        catch (JsonException)
+        {
+            // Une réponse tronquée ou non JSON ne suffit pas pour conclure à un refus.
+        }
+    }
+
+    public bool LectureConfirmee(ReleveVideos? dernier) =>
+        Etat == EtatFlux.Lecture
+        || (Etat is (EtatFlux.Inactif or EtatFlux.Attente or EtatFlux.Expire) && dernier?.EnLecture == true);
+
+    private async Task SonderAsync()
+    {
+        if (Etat != EtatFlux.Attente || _sondageEnCours || _coeur is null)
+            return;
+
+        var generation = _generation;
+        bool Obsolete() => generation != _generation || Etat != EtatFlux.Attente;
         _sondageEnCours = true;
         try
         {
-            var releve = await LireVideosAsync(_coeur);
-            Journal.Flux("vidéos=" + releve.Nombre.ToString(CultureInfo.InvariantCulture)
-                + " readyState=" + (releve.Etats.Count == 0 ? "(aucune)" : string.Join(",", releve.Etats)));
+            var releve = await ReleveVideos.LireAsync(_coeur);
+            if (Obsolete())
+                return;
+            Journal.Flux("vidéos=" + releve.Videos.Length.ToString(CultureInfo.InvariantCulture)
+                + " readyState=" + string.Join(",", releve.Videos.Select(v => v.ReadyState)));
 
-            if (releve.Etats.Any(etat => etat >= 3))
+            if (releve.EnLecture)
             {
-                _lectureAtteinte = true;
-                _actif = false;
-                _sondage.Stop();
-                Journal.Flux("Playback reached: a video has readyState >= 3.");
-                Verdict?.Invoke("Video stream: playing — <video> element with readyState ≥ 3");
+                Terminer(EtatFlux.Lecture, "Video stream: playing — active video on the stream page");
                 return;
             }
 
-            if (await ReleverBlocageFormuleAsync(_coeur))
+            var texte = await PageWeb.TexteAsync(_coeur.ExecuteScriptAsync, 8000);
+            if (Obsolete())
                 return;
-
-            if (await ReleverErreurFluxAsync(_coeur))
+            if (ContientMurAbonnement(texte))
+            {
+                var jouable = _estFiche?.Invoke(_coeur.Source) == true && await ABoutonLancementAsync(_coeur);
+                if (Obsolete())
+                    return;
+                if (!jouable)
+                {
+                    Terminer(EtatFlux.Abonnement, "Video stream: subscription wall — upgrade / subscribe text on screen");
+                    return;
+                }
+            }
+            if (ContientErreurFlux(texte))
+            {
+                Terminer(EtatFlux.Erreur, "Video stream: page error — visible failure text");
                 return;
+            }
 
             if (DateTime.UtcNow < _echeanceUtc)
                 return;
 
-            _actif = false;
-            _sondage.Stop();
-            if (_lectureAtteinte)
-                return;
-
-            var texte = await PageWeb.TexteAsync(_coeur.ExecuteScriptAsync, 2000);
             var sb = new StringBuilder();
-            sb.AppendLine("STREAM FAIL: no video reached readyState >= 3 within 90 s.");
+            sb.AppendLine("STREAM FAIL: no active video on the stream page within 90 s.");
             sb.Append("URL: ").AppendLine(_coeur.Source);
             sb.Append("HTTP: ").AppendLine(_dernierHttp.ToString(CultureInfo.InvariantCulture));
             sb.AppendLine("Visible text:");
             sb.Append(texte.Length <= 2000 ? texte : texte[..2000]);
             Journal.Flux(sb.ToString().TrimEnd());
-            Verdict?.Invoke("Video stream: failed — no video readyState ≥ 3 within 90s");
+            Terminer(EtatFlux.Expire, "Video stream: failed — no active video within 90s");
         }
         catch (Exception ex)
         {
@@ -117,75 +184,6 @@ internal sealed class FluxDiagnostic : IDisposable
         {
             _sondageEnCours = false;
         }
-    }
-
-    private static async Task<ReleveVideos> LireVideosAsync(CoreWebView2 coeur)
-    {
-        const string script = """
-            (function () {
-              var videos = document.querySelectorAll("video");
-              var etats = [];
-              for (var i = 0; i < videos.length; i++) etats.push(videos[i].readyState);
-              return { nombre: videos.length, etats: etats };
-            })()
-            """;
-
-        var json = await coeur.ExecuteScriptAsync(script);
-        if (string.IsNullOrWhiteSpace(json) || json == "null")
-            return new ReleveVideos(0, []);
-
-        using var document = JsonDocument.Parse(json);
-        var racine = document.RootElement;
-        var nombre = racine.TryGetProperty("nombre", out var nombreJson) && nombreJson.TryGetInt32(out var n) ? n : 0;
-        var etats = new List<int>();
-        if (racine.TryGetProperty("etats", out var etatsJson) && etatsJson.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var etat in etatsJson.EnumerateArray())
-            {
-                if (etat.TryGetInt32(out var valeur))
-                    etats.Add(valeur);
-            }
-        }
-
-        return new ReleveVideos(nombre, etats);
-    }
-
-    /// <summary>
-    /// Mur d'abonnement. Le verdict reste « blocage formule », distinct de « échec ».
-    /// </summary>
-    private async Task<bool> ReleverBlocageFormuleAsync(CoreWebView2 coeur)
-    {
-        var texte = await PageWeb.TexteAsync(coeur.ExecuteScriptAsync, 8000);
-        if (_estFiche?.Invoke(coeur.Source) == true && await ABoutonLancementAsync(coeur))
-            return false;
-        if (!ContientMurAbonnement(texte))
-            return false;
-
-        var extrait = texte.Length <= 500 ? texte : texte[..500];
-        Journal.Flux("[BLOCAGE] " + extrait);
-        _actif = false;
-        _sondage.Stop();
-        Journal.Flux("Verdict: subscription wall");
-        Verdict?.Invoke("Video stream: subscription wall — upgrade / subscribe text on screen");
-        return true;
-    }
-
-    /// <summary>
-    /// Erreur déjà affichée par la page. Le verdict « erreur de flux » reste distinct de « échec » et de « blocage formule ».
-    /// </summary>
-    private async Task<bool> ReleverErreurFluxAsync(CoreWebView2 coeur)
-    {
-        var texte = await PageWeb.TexteAsync(coeur.ExecuteScriptAsync, 8000);
-        if (!ContientErreurFlux(texte))
-            return false;
-
-        var extrait = texte.Length <= 500 ? texte : texte[..500];
-        Journal.Flux("[ERREUR] " + extrait + Environment.NewLine + "URL: " + coeur.Source);
-        _actif = false;
-        _sondage.Stop();
-        Journal.Flux("Verdict: page error");
-        Verdict?.Invoke("Video stream: page error — visible failure text (error / incompatible / impossible…)");
-        return true;
     }
 
     private static bool ContientErreurFlux(string texte)
@@ -238,6 +236,4 @@ internal sealed class FluxDiagnostic : IDisposable
         var json = await coeur.ExecuteScriptAsync(script);
         return string.Equals(json, "true", StringComparison.Ordinal);
     }
-
-    private readonly record struct ReleveVideos(int Nombre, List<int> Etats);
 }
